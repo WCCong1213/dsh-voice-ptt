@@ -45,7 +45,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ── jsdom ────────────────────────────────────────────────────────────────────
 // jsdom does not implement `isContentEditable`; the real composer is a
 // Lexical contenteditable, so the fake one declares the attribute explicitly.
-const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div contenteditable="true" id="composer"></div></body></html>', {
+const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div contenteditable="true" id="composer"></div><textarea id="answer"></textarea><input type="checkbox" id="check"></body></html>', {
 	url: 'http://127.0.0.1:30401/',
 	pretendToBeVisual: true,
 });
@@ -199,8 +199,15 @@ const render = (sessionId = 's1') => act(async () => { root.render(React.createE
 const button = () => container.querySelector('[data-dsh-voice-ptt="button"]');
 const state = () => button()?.dataset.state;
 const text = () => container.querySelector('.dsh-vptt-btn')?.textContent ?? '';
-const key = (type, code, target = document.getElementById('composer'), repeat = false) => {
-	const event = new dom.window.KeyboardEvent(type, { code, key: code === 'Space' ? ' ' : code, bubbles: true, cancelable: true, repeat });
+const key = (type, code, target = document.getElementById('composer'), repeat = false, extra = {}) => {
+	const event = new dom.window.KeyboardEvent(type, { code, key: code === 'Space' ? ' ' : code, bubbles: true, cancelable: true, repeat, ...extra });
+	target.dispatchEvent(event);
+	return event;
+};
+/** Dispatch an IME composition event on a target (jsdom supports CompositionEvent). */
+const composition = (type, target) => {
+	const Ctor = dom.window.CompositionEvent || dom.window.Event;
+	const event = new Ctor(type, { bubbles: true, cancelable: true, data: '' });
 	target.dispatchEvent(event);
 	return event;
 };
@@ -241,11 +248,16 @@ check('provider present → button enabled', state() === 'idle' && button().disa
 
 // ── 2. full happy path: hold Space → release → sent ────────────────────────
 await reset();
-await act(async () => { key('keydown', 'Space'); await sleep(400); });
+// v0.2.3: keydown is deliberately NOT prevented — a short release must type a
+// space. Long hold is what starts dictation; only once recording does keydown
+// (and auto-repeat) get swallowed.
+const firstKd = key('keydown', 'Space');
+check('Space keydown NOT prevented (short press can type a space)', firstKd.defaultPrevented === false, `prevented=${firstKd.defaultPrevented}`);
+await act(async () => { await sleep(400); });
 check('hold Space → recording', state() === 'recording', `state=${state()} text=${text()}`);
 check('mic started once', mic.started === 1, String(mic.started));
 const kd = key('keydown', 'Space');
-check('Space keydown preventDefault (no space typed)', kd.defaultPrevented === true);
+check('Space keydown preventDefault while recording (no space typed)', kd.defaultPrevented === true);
 // Holding produces an auto-repeat stream; every one of those must be swallowed
 // too, or the editor receives a space per repeat tick.
 const repeat1 = key('keydown', 'Space', undefined, true);
@@ -332,25 +344,25 @@ check('draft has text → Space does NOT record and is NOT swallowed', spaced.de
 await act(async () => { key('keyup', 'Space'); });
 await reset();
 
-// ── 9c. quotes are not typing: Space still dictates next to a quote ─────────
-const startedBeforeQuote = mic.started;
+// ── 9c. a `> ` blockquote marker means the user is typing a quote ──────────
+// A `>` line used to be skipped wholesale as a "reference", so Space started
+// dictation and the user could not type a space inside `> …`. Now every `>`
+// line counts as typing: Space stays a plain space. Dictation remains via the
+// mic button.
 for (const [label, draftText] of [
+	['bare marker', '>'],
 	['single-line quote', '> 这是一段引用'],
 	['wrapped quote', '> 引用第一行\n> 引用第二行'],
-	['quote with trailing blank', '> 引用\n\n'],
+	['quote with trailing prose', '> 引用后面我自己打的字'],
+	['quote + typed text', '> 引用\n我自己打的字'],
 ]) {
 	await reset();
 	await act(async () => { store.set({ draft: draftText }); await sleep(40); });
+	const startedBeforeQuote = mic.started;
 	const kdQuote = key('keydown', 'Space');
 	await act(async () => { await sleep(400); key('keyup', 'Space'); await sleep(120); });
-	check(`draft is only a ${label} → Space records`, kdQuote.defaultPrevented === true && mic.started > startedBeforeQuote, `prevented=${kdQuote.defaultPrevented}`);
+	check(`draft ${label} → Space is a plain space (no dictation)`, kdQuote.defaultPrevented === false && mic.started === startedBeforeQuote, `prevented=${kdQuote.defaultPrevented} mic=${mic.started}/${startedBeforeQuote}`);
 }
-await reset();
-await act(async () => { store.set({ draft: '> 引用\n我自己打的字' }); await sleep(40); });
-const startedMixed = mic.started;
-const kdMixed = key('keydown', 'Space');
-await act(async () => { await sleep(60); key('keyup', 'Space'); });
-check('quote + typed text → Space is a plain space again', kdMixed.defaultPrevented === false && mic.started === startedMixed, `prevented=${kdMixed.defaultPrevented}`);
 await reset();
 
 // ── 9d. dropped file paths are references, not typing ──────────────────────
@@ -360,13 +372,13 @@ for (const [label, draftText] of [
 	['forward-slash path', 'F:/1 工作/报表.xlsx'],
 	['quoted posix path', '"/home/me/report.docx"'],
 	['two dropped paths', '"F:\\a.xlsx"\n"F:\\b.docx"'],
-	['path plus quote', '"F:\\a.xlsx"\n> 引用一段'],
 ]) {
 	await reset();
 	await act(async () => { store.set({ draft: draftText }); await sleep(40); });
+	const startedBeforePath = mic.started;
 	const kdPath = key('keydown', 'Space');
 	await act(async () => { await sleep(400); key('keyup', 'Space'); await sleep(120); });
-	check(`${label} → Space records`, kdPath.defaultPrevented === true, `prevented=${kdPath.defaultPrevented} draft=${JSON.stringify(draftText)}`);
+	check(`${label} → Space starts dictation on long hold`, mic.started > startedBeforePath && state() === 'idle', `mic=${mic.started}/${startedBeforePath} state=${state()} draft=${JSON.stringify(draftText)}`);
 }
 
 // A path followed by prose is prose: the user typed something next to it.
@@ -405,7 +417,90 @@ check('official mic idle → our dot returns to idle', state() === 'idle', `stat
 official.remove();
 await act(async () => { await sleep(600); });
 
-// ── 12. unmount cleans up the document listeners ────────────────────────────
+// ── 12. inline dictation (question card textarea) ───────────────────────────
+const answer = document.getElementById('answer');
+const resetAnswer = () => { answer.value = ''; answer.setSelectionRange(0, 0); };
+const inlineKey = (type, target = answer, repeat = false) => {
+	const event = new dom.window.KeyboardEvent(type, { code: 'Space', key: ' ', bubbles: true, cancelable: true, repeat });
+	target.dispatchEvent(event);
+	return event;
+};
+
+await reset(); resetAnswer(); speech.calls = 0;
+const inlineKd = inlineKey('keydown');
+check('inline: Space keydown NOT prevented (short press can type a space)', inlineKd.defaultPrevented === false, `prevented=${inlineKd.defaultPrevented}`);
+await act(async () => { await sleep(400); });
+check('inline: recording started via apply-level handler', state() === 'idle' && mic.started > 0, `state=${state()} mic=${mic.started}`);
+await act(async () => { inlineKey('keyup'); await sleep(80); });
+check('inline: transcript typed into the textarea', answer.value === '帮我看看那个报表哪里不对逐项核对一下', `value="${answer.value}"`);
+check('inline: NOT inserted into composer, NOT submitted', actions.inserts.length === 0 && actions.submits === 0 && store.state.draft === '', `inserts=${actions.inserts.length} submits=${actions.submits} draft=${store.state.draft}`);
+check('inline: transcribe route used once', speech.calls === 1, String(speech.calls));
+
+// inline at a caret: keep the surrounding text, insert at the position
+await reset(); speech.calls = 0; answer.value = '前缀后缀'; answer.setSelectionRange(2, 2);
+await act(async () => { inlineKey('keydown'); await sleep(400); inlineKey('keyup'); await sleep(80); });
+check('inline: inserts at caret, keeps existing text', answer.value === '前缀帮我看看那个报表哪里不对逐项核对一下后缀', `value="${answer.value}"`);
+
+// Esc cancels inline recording, nothing typed
+await reset(); resetAnswer(); speech.calls = 0;
+await act(async () => { inlineKey('keydown'); await sleep(400); document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await sleep(20); inlineKey('keyup'); await sleep(50); });
+check('inline: Esc cancels → no text, no transcribe', answer.value === '' && speech.calls === 0, `value="${answer.value}" calls=${speech.calls}`);
+
+// toggles / non-text controls
+await reset(); resetAnswer(); speech.calls = 0;
+await setSettings({ spaceEnabled: false });
+const kdOff = inlineKey('keydown');
+await act(async () => { inlineKey('keyup'); await sleep(30); });
+check('inline: spaceEnabled off → Space is a plain space', kdOff.defaultPrevented === false && speech.calls === 0);
+await defaultSettings();
+const kdCheck = inlineKey('keydown', document.getElementById('check'));
+await act(async () => { await sleep(30); });
+check('inline: checkbox ignored', kdCheck.defaultPrevented === false && speech.calls === 0);
+
+// short hold is discarded (no stray "嗯" from a tap)
+await reset(); resetAnswer(); speech.calls = 0;
+await act(async () => { inlineKey('keydown'); await sleep(120); inlineKey('keyup'); await sleep(50); });
+check('inline: short hold discarded', answer.value === '' && speech.calls === 0);
+
+// ── 13. IME composition: Space confirms the candidate, never dictates ───────
+await reset();
+const composer = document.getElementById('composer');
+// Standard isComposing flag (what mainstream Chromium/WebKit report).
+const micBeforeIme = mic.started;
+const kdImeFlag = key('keydown', 'Space', composer, false, { isComposing: true });
+check('IME: isComposing Space is NOT swallowed', kdImeFlag.defaultPrevented === false && state() === 'idle', `prevented=${kdImeFlag.defaultPrevented} state=${state()}`);
+await act(async () => { key('keyup', 'Space', composer, false, { isComposing: true }); await sleep(30); });
+check('IME: no recording started after flagged keydown', mic.started === micBeforeIme && actions.inserts.length === 0, `mic=${mic.started}/${micBeforeIme} inserts=${actions.inserts.length}`);
+
+// keyCode 229 / key 'Process' legacy IME signals.
+const kdImeLegacy = key('keydown', 'Space', composer, false, { keyCode: 229, key: 'Process' });
+check('IME: keyCode 229 Space is NOT swallowed', kdImeLegacy.defaultPrevented === false && state() === 'idle', `prevented=${kdImeLegacy.defaultPrevented}`);
+await act(async () => { key('keyup', 'Space', composer); await sleep(30); });
+
+// compositionstart/end trackers (IMEs that fire an unflagged keydown).
+await reset();
+const micBeforeTracked = mic.started;
+composition('compositionstart', composer);
+const kdImeTracked = key('keydown', 'Space', composer);
+await act(async () => { key('keyup', 'Space', composer); await sleep(30); });
+check('IME: compositionstart Space is NOT swallowed', kdImeTracked.defaultPrevented === false && mic.started === micBeforeTracked, `prevented=${kdImeTracked.defaultPrevented} mic=${mic.started}/${micBeforeTracked}`);
+composition('compositionend', composer);
+// After the composition ends, Space works again. In v0.2.3 keydown is never
+// prevented (short press types a space); long hold is what starts dictation.
+const micBeforeAfterIme = mic.started;
+const kdAfterIme = key('keydown', 'Space', composer);
+await act(async () => { await sleep(400); key('keyup', 'Space', composer); await sleep(120); });
+check('IME: Space works again after compositionend', kdAfterIme.defaultPrevented === false && mic.started > micBeforeAfterIme, `prevented=${kdAfterIme.defaultPrevented} mic=${mic.started}/${micBeforeAfterIme}`);
+
+// Inline answer field: IME guard applies there too.
+await reset(); resetAnswer();
+composition('compositionstart', answer);
+const inlineIme = inlineKey('keydown');
+await act(async () => { inlineKey('keyup'); await sleep(30); });
+check('inline IME: composition Space is NOT swallowed', inlineIme.defaultPrevented === false && answer.value === '', `prevented=${inlineIme.defaultPrevented} value="${answer.value}"`);
+composition('compositionend', answer);
+
+// ── 14. unmount cleans up the document listeners ────────────────────────────
 await act(async () => { root.unmount(); });
 const kd4 = key('keydown', 'Space');
 check('after unmount → Space no longer handled', kd4.defaultPrevented === false);
