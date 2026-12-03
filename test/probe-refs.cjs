@@ -11,13 +11,17 @@ const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'client.js'), 'utf8');
 
 const quoted = source.match(/const REFERENCE_QUOTED_PATH = .*?;/)[0];
-const bare = source.match(/const REFERENCE_BARE_PATH = .*?;/s)[0];
 const loneAt = source.match(/const LONE_AT = .*?;/s)[0];
+const stripStart = source.indexOf('function stripBarePath');
+const stripEnd = source.indexOf('\n\t\t}', stripStart) + 4;
+const stripBody = source.slice(stripStart, stripEnd);
 const start = source.indexOf('const draftIsOnlyReferences');
 const end = source.indexOf('\n\t\t};', start) + 5;
 const body = source.slice(start, end);
 
-const draftIsOnlyReferences = new Function(`${quoted}\n${bare}\n${loneAt}\n${body}\nreturn draftIsOnlyReferences;`)();
+const draftIsOnlyReferences = new Function(
+	`${quoted}\n${loneAt}\n${stripBody}\n${body}\nreturn draftIsOnlyReferences;`,
+)();
 
 /** [label, draft, expectedIsReferenceOnly] */
 const cases = [
@@ -41,6 +45,12 @@ const cases = [
 	['real @-quoted path', '@"F:\\1 工作\\2627财年\\豪能股份\\豪能2026预审+年审时间安排表.xlsx" ', true],
 	['two @-quoted paths', '@"F:\\a.xlsx"\n@"F:\\b.docx"', true],
 	['@-path then typed text', '@"F:\\a.xlsx" 帮我看看这个表', false],
+	// The sidebar tree now inserts a reference token too; without whitespace it
+	// stays unquoted, so the bare for must accept the same leading @.
+	['@-bare path (no spaces)', '@F:\\a\\b.xlsx', true],
+	['@-bare posix path', '@/home/me/report.docx', true],
+	['two @-bare paths', '@F:\\a.xlsx\n@F:\\b.docx', true],
+	['@-bare path then typed text', '@F:\\a.xlsx 帮我看看', false],
 ];
 
 let failed = 0;
